@@ -129,7 +129,8 @@ impl Service {
                     if tolerant {
                         Answer::Refused { message: format!("{DENIED} {e}") }
                     } else {
-                        self.start(&message, Content::Discarded)?.unwrap_or(Answer::NotFound)
+                        // Without reserving the key, as this may not even be a client of the job
+                        Answer::Created { url: self.content_url(self.add(Content::Discarded)?) }
                     }
                 }
             },

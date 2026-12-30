@@ -31,17 +31,17 @@ struct Key {
 }
 
 /// What the console gets of the token of this `Authorization` header: its content, which is no secret, and the proof that
-/// GitHub signed it, but not the signature.
+/// GitHub signed it, but not the signature. `None` if it isn't a token signed by GitHub.
 pub async fn prove(
     client: &http::Client,
     keys_url: &str,
     authorization: &HeaderValue,
     purpose: &str,
-) -> Result<String> {
-    let token = authorization.to_str().ok().and_then(|value| value.strip_prefix("Bearer "));
-    let (content, signature) = token.and_then(|token| token.rsplit_once('.')).ok_or_else(|| unexpected("format"))?;
-    let header: Header = json(content.split('.').next().unwrap_or_default())?;
-    let signature = decode(signature)?;
+) -> Result<Option<String>> {
+    let (content, signature, key_id) = match parse(authorization) {
+        Ok(token) => token,
+        Err(e) => return Ok(refused(&e)),
+    };
 
     let request = Request::get(keys_url).body(http::full("")).context(|| "address of GitHub's keys".into())?;
     let response = client.send(request).await?;
@@ -50,12 +50,30 @@ pub async fn prove(
     }
     let keys: Keys =
         serde_json::from_str(&http::text(response.into_body()).await?).context(|| "GitHub's keys".into())?;
-    let key = keys.keys.iter().find(|key| key.kid == header.kid).ok_or_else(|| unexpected("key"))?;
+    let Some(key) = keys.keys.iter().find(|key| key.kid == key_id) else { return Ok(refused(&unexpected("key"))) };
 
     let proof = proof::prove(&decode(&key.n)?, content.as_bytes(), &signature, purpose.as_bytes(), |bytes| {
         rand::fill(bytes).map_err(|_| Error::new("no random numbers"))
-    })?;
-    Ok(serde_json::json!({"job_token": content, "proof": URL_SAFE_NO_PAD.encode(proof)}).to_string())
+    });
+    match proof {
+        Ok(proof) => {
+            Ok(Some(serde_json::json!({"job_token": content, "proof": URL_SAFE_NO_PAD.encode(proof)}).to_string()))
+        }
+        Err(e) => Ok(refused(&e)),
+    }
+}
+
+fn refused(reason: &Error) -> Option<String> {
+    crate::log!("Passing a request on to GitHub: {reason}");
+    None
+}
+
+/// The content and the signature of the token, and the id of the key it is signed with.
+fn parse(authorization: &HeaderValue) -> Result<(&str, Vec<u8>, String)> {
+    let token = authorization.to_str().ok().and_then(|value| value.strip_prefix("Bearer "));
+    let (content, signature) = token.and_then(|token| token.rsplit_once('.')).ok_or_else(|| unexpected("format"))?;
+    let header: Header = json(content.split('.').next().unwrap_or_default())?;
+    Ok((content, decode(signature)?, header.kid))
 }
 
 fn json<T: DeserializeOwned>(part: &str) -> Result<T> {

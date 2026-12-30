@@ -42,6 +42,8 @@ struct World {
     /// The answers of the console. The last one is repeated.
     answers: Vec<(u16, String)>,
     asked: usize,
+    /// Whether GitHub's keys can't be reached.
+    keys_down: bool,
 }
 
 struct Agent {
@@ -207,6 +209,8 @@ fn answer(world: &Mutex<World>, request: &Request<Bytes>) -> Response<Body> {
         let answer = world.answers[world.asked.min(world.answers.len() - 1)].clone();
         world.asked += 1;
         (answer.0, answer.1.into())
+    } else if path == "/keys" && world.keys_down {
+        (503, Bytes::new())
     } else if path == "/keys" {
         (200, JOB_TOKEN.into())
     } else if let Some(path) = path.strip_prefix("/github") {
@@ -545,22 +549,41 @@ async fn others_on_the_vm_get_no_access() {
     let service = format!("{}/twirp/github.actions.results.api.v1.CacheService", agent.url);
     let forged = format!("{}AAAA", &authorization()[..authorization().len() - 4]);
     for token in [None, Some("Bearer x"), Some(forged.as_str())] {
-        let mut headers = vec![("content-type", "application/json"), ("user-agent", GITHUB_CLIENT)];
-        headers.extend(token.map(|token| ("authorization", token)));
-        for (method, message) in [
-            ("GetCacheEntryDownloadURL", r#"{"key":"a","version":"v"}"#),
-            ("CreateCacheEntry", r#"{"key":"b","version":"v"}"#),
-            ("FinalizeCacheEntryUpload", r#"{"key":"new","version":"v","size_bytes":"4"}"#),
-        ] {
-            let answer = agent.send("POST", &format!("{service}/{method}"), &headers, message).await;
-            assert_eq!(serde_json::from_slice::<Value>(&answer.body).unwrap()["ok"], false, "{method} {token:?}");
+        for client in [GITHUB_CLIENT, DOCKER_CLIENT] {
+            let mut headers = vec![("content-type", "application/json"), ("user-agent", client)];
+            headers.extend(token.map(|token| ("authorization", token)));
+            for (method, message) in [
+                ("GetCacheEntryDownloadURL", r#"{"key":"a","version":"v"}"#),
+                ("CreateCacheEntry", r#"{"key":"b","version":"v"}"#),
+                ("FinalizeCacheEntryUpload", r#"{"key":"new","version":"v","size_bytes":"4"}"#),
+            ] {
+                let answer = agent.send("POST", &format!("{service}/{method}"), &headers, message).await;
+                if token.is_some() {
+                    let expected = format!("POST /twirp/github.actions.results.api.v1.CacheService/{method} {message}");
+                    assert_eq!(answer.body, expected, "GitHub refuses it");
+                } else if client == GITHUB_CLIENT {
+                    assert_eq!(serde_json::from_slice::<Value>(&answer.body).unwrap()["ok"], false, "{method}");
+                }
+            }
         }
     }
     for id in ["1", "0", "x", "", &"0".repeat(32)] {
         assert_eq!(agent.send("GET", &format!("{}/sprinters-cache/{id}", agent.url), &[], "").await.status, 404);
     }
     assert_eq!(agent.world(|w| w.asked), 1);
-    assert_eq!(agent.finalize(GITHUB_CLIENT, "new", 4).await["ok"], true, "the job itself isn't affected");
+    // The job itself isn't affected
+    assert_eq!(agent.finalize(GITHUB_CLIENT, "new", 4).await["ok"], true);
+    agent.create(DOCKER_CLIENT, "b").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn others_on_the_vm_decide_nothing_for_the_job() {
+    let agent = Agent::with_bucket().await;
+    agent.add(&format!("{OWN}v/a/1798585900000"), "x", FUTURE);
+    let url = format!("{}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL", agent.url);
+    let headers = [("content-type", "application/json"), ("authorization", "Bearer x")];
+    agent.send("POST", &url, &headers, r#"{"key":"a","version":"v"}"#).await;
+    assert!(agent.find("a", &[]).await.is_some(), "the job uses S3");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -571,6 +594,16 @@ async fn artifacts_go_to_github() {
         agent.send("POST", &format!("{}{path}", agent.url), &[("content-type", "application/json")], "x").await;
     assert_eq!(answer.body, format!("POST {path} x"));
     assert_eq!(agent.world(|w| w.asked), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_still_valid_are_used_without_waiting() {
+    let agent = Agent::start(vec![s3_answer(Some(OWN), 60)]).await;
+    agent.add(&format!("{OWN}v/a/1798585900000"), "x", FUTURE);
+    assert!(agent.find("a", &[]).await.is_some());
+    agent.world(|w| w.keys_down = true);
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), agent.find("a", &[])).await;
+    assert!(found.expect("doesn't wait for GitHub's keys").is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

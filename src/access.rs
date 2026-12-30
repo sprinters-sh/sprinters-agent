@@ -91,56 +91,86 @@ impl Provider {
         Self { client, url, keys_url, current: Mutex::new(None) }
     }
 
-    /// Whether S3 or GitHub's cache is used is decided once, so that a job never mixes both.
+    /// Whether S3 or GitHub's cache is used is decided once, by the first request with a token GitHub signed, so that a job
+    /// never mixes both.
     ///
     /// `authorization` is the header with the token of the job. Only those who have it may use the caches, as with GitHub's:
     /// other programs on the VM, e.g. in a container, can reach the agent too.
     pub async fn get(&self, authorization: Option<&HeaderValue>) -> Result<Access> {
         let authorization = authorization.ok_or_else(|| Error::new("the token of the job is missing"))?;
+        let deadline = {
+            let current = self.current.lock().await;
+            if let Some(access) = Self::known(current.as_ref(), authorization) {
+                return Ok(access);
+            }
+            // Credentials being renewed still work, so there is no need to wait
+            if current.is_none() { FIRST_DEADLINE } else { Duration::ZERO }
+        };
+
+        let start = Instant::now();
+        // Not while holding the lock, or others could stop the job from using the cache by sending invalid tokens
+        let proof = loop {
+            match self.prove(authorization).await {
+                Ok(Some(proof)) => break Ok(proof),
+                // Decides nothing for the job: GitHub checks the token itself
+                Ok(None) => return Ok(Access::GitHub),
+                Err(e) if start.elapsed() >= deadline => break Err(e),
+                Err(_) => sleep(RETRY_WAIT).await,
+            }
+        };
+
         // Held while asking the console, so that parallel requests ask only once
         let mut current = self.current.lock().await;
-        match current.as_ref() {
-            None => {
-                let access = self.first(authorization).await;
+        if let Some(access) = Self::known(current.as_ref(), authorization) {
+            return Ok(access);
+        }
+        let Some(Known { access: Access::S3(bucket), .. }) = current.as_ref() else {
+            let proof = match proof {
+                Ok(proof) => proof,
+                // Not remembered, as the token may be made up
+                Err(e) => {
+                    log!("Passing a request on to GitHub: {e}");
+                    return Ok(Access::GitHub);
+                }
+            };
+            let access = self.first(&proof, start).await;
+            *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
+            return Ok(access);
+        };
+        let answer = match proof {
+            Ok(proof) => self.ask(&proof).await,
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(Attempt::Done(access @ Access::S3(_))) => {
                 *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
                 Ok(access)
             }
-            Some(known @ Known { access: Access::S3(bucket), .. })
-                if !known.is_for(authorization)
-                    || time::now_millis() + RENEW_BEFORE_MILLIS > bucket.expires_at_millis =>
+            _ if current.as_ref().is_some_and(|known| known.is_for(authorization))
+                && time::now_millis() < bucket.expires_at_millis =>
             {
-                let answer = match self.prove(authorization).await {
-                    Ok(proof) => self.ask(&proof).await,
-                    Err(e) => Err(e),
-                };
-                match answer {
-                    Ok(Attempt::Done(access @ Access::S3(_))) => {
-                        *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
-                        Ok(access)
-                    }
-                    _ if known.is_for(authorization) && time::now_millis() < bucket.expires_at_millis => {
-                        Ok(Access::S3(bucket.clone()))
-                    }
-                    Ok(_) => Err(Error::new("the bucket can't be used anymore")),
-                    Err(e) => Err(e),
-                }
+                Ok(Access::S3(bucket.clone()))
             }
-            Some(known) => Ok(known.access.clone()),
+            Ok(_) => Err(Error::new("the bucket can't be used anymore")),
+            Err(e) => Err(e),
         }
     }
 
-    async fn first(&self, authorization: &HeaderValue) -> Access {
-        let start = Instant::now();
-        let mut proof = Err(Error::new("not proven yet"));
-        loop {
-            if proof.is_err() {
-                proof = self.prove(authorization).await;
+    /// What was already decided, unless it is for another token, or the credentials have to be renewed.
+    fn known(current: Option<&Known>, authorization: &HeaderValue) -> Option<Access> {
+        let known = current?;
+        let usable = match &known.access {
+            Access::GitHub => true,
+            Access::S3(bucket) => {
+                known.is_for(authorization) && time::now_millis() + RENEW_BEFORE_MILLIS <= bucket.expires_at_millis
             }
-            let answer = match &proof {
-                Ok(proof) => self.ask(proof).await,
-                Err(e) => Err(e.clone()),
-            };
-            let problem = match answer {
+        };
+        usable.then(|| known.access.clone())
+    }
+
+    async fn first(&self, proof: &str, start: Instant) -> Access {
+        loop {
+            let problem = match self.ask(proof).await {
                 Ok(Attempt::Done(access)) => {
                     if let Access::S3(bucket) = &access {
                         log!("Using bucket {} in {}", bucket.name, bucket.region);
@@ -158,8 +188,8 @@ impl Provider {
         }
     }
 
-    /// Only for this runner: the end of the address is its secret.
-    async fn prove(&self, authorization: &HeaderValue) -> Result<String> {
+    /// `None` if GitHub didn't sign this token. Only for this runner: the end of the address is its secret.
+    async fn prove(&self, authorization: &HeaderValue) -> Result<Option<String>> {
         let secret = self.url.rsplit('/').next().unwrap_or_default();
         let proof = token::prove(&self.client, &self.keys_url, authorization, secret);
         timeout(REQUEST_TIMEOUT, proof).await.map_err(|_| Error::new("no answer from GitHub"))?
