@@ -1,0 +1,62 @@
+name: Build
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+    branches:
+      - main
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner-spec: m8id.xlarge:ubuntu-26.04-minimal
+          - arch: arm64
+            runner-spec: m8gd.xlarge:ubuntu-26.04-arm-minimal
+    runs-on:
+      - sprinters:aws:${{ matrix.runner-spec }}:spot=rerun
+      - ${{ github.run_id }}-${{ github.run_attempt }}-test-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check and test
+        run: ./build.sh check
+      - name: Try real clients
+        run: ./tests/clients.sh
+
+  build:
+    runs-on:
+      - sprinters:aws:m8id.xlarge:ubuntu-26.04-minimal:spot=rerun
+      - ${{ github.run_id }}-${{ github.run_attempt }}-build
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: ./build.sh release "$PWD/build"
+      - name: Upload the binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: sprinters-agent
+          path: build/
+          retention-days: 1
+
+  # In its own job, so that nothing the build downloads can use the token that may publish
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: sprinters-agent
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Also creates the tag
+          gh release create "$GITHUB_RUN_NUMBER" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$GITHUB_RUN_NUMBER" --notes "" sprinters-agent-*
