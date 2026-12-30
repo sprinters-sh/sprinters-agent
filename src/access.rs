@@ -4,6 +4,7 @@
 use crate::error::{Context, Error, Result};
 use crate::sign::Keys;
 use crate::{http, log, time, token};
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use serde::Deserialize;
@@ -65,11 +66,23 @@ enum Attempt {
     NotYet,
 }
 
+struct Known {
+    access: Access,
+    /// The header with the token for which the console gave access.
+    authorization: HeaderValue,
+}
+
+impl Known {
+    fn is_for(&self, authorization: &HeaderValue) -> bool {
+        verify_slices_are_equal(self.authorization.as_bytes(), authorization.as_bytes()).is_ok()
+    }
+}
+
 pub struct Provider {
     client: http::Client,
     url: String,
     keys_url: String,
-    current: Mutex<Option<Access>>,
+    current: Mutex<Option<Known>>,
 }
 
 impl Provider {
@@ -80,7 +93,8 @@ impl Provider {
 
     /// Whether S3 or GitHub's cache is used is decided once, so that a job never mixes both.
     ///
-    /// `authorization` is the header with the token of the job.
+    /// `authorization` is the header with the token of the job. Only those who have it may use the caches, as with GitHub's:
+    /// other programs on the VM, e.g. in a container, can reach the agent too.
     pub async fn get(&self, authorization: Option<&HeaderValue>) -> Result<Access> {
         let authorization = authorization.ok_or_else(|| Error::new("the token of the job is missing"))?;
         // Held while asking the console, so that parallel requests ask only once
@@ -88,25 +102,30 @@ impl Provider {
         match current.as_ref() {
             None => {
                 let access = self.first(authorization).await;
-                *current = Some(access.clone());
+                *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
                 Ok(access)
             }
-            Some(Access::S3(bucket)) if time::now_millis() + RENEW_BEFORE_MILLIS > bucket.expires_at_millis => {
+            Some(known @ Known { access: Access::S3(bucket), .. })
+                if !known.is_for(authorization)
+                    || time::now_millis() + RENEW_BEFORE_MILLIS > bucket.expires_at_millis =>
+            {
                 let answer = match self.prove(authorization).await {
                     Ok(proof) => self.ask(&proof).await,
                     Err(e) => Err(e),
                 };
                 match answer {
                     Ok(Attempt::Done(access @ Access::S3(_))) => {
-                        *current = Some(access.clone());
+                        *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
                         Ok(access)
                     }
-                    _ if time::now_millis() < bucket.expires_at_millis => Ok(Access::S3(bucket.clone())),
+                    _ if known.is_for(authorization) && time::now_millis() < bucket.expires_at_millis => {
+                        Ok(Access::S3(bucket.clone()))
+                    }
                     Ok(_) => Err(Error::new("the bucket can't be used anymore")),
                     Err(e) => Err(e),
                 }
             }
-            Some(access) => Ok(access.clone()),
+            Some(known) => Ok(known.access.clone()),
         }
     }
 

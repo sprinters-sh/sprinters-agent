@@ -12,13 +12,13 @@ use crate::messages::{Answer, Format, Method, Request as Message};
 use crate::s3::{Object, S3};
 use crate::upload::{Buffers, Upload};
 use crate::{log, names, time, xml};
+use aws_lc_rs::rand;
 use futures_util::future::try_join_all;
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE, USER_AGENT};
 use hyper::{Request, Response, StatusCode, Uri};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const SERVICE: &str = "/twirp/github.actions.results.api.v1.CacheService/";
@@ -43,10 +43,10 @@ pub struct Service {
     url: String,
     /// The address of GitHub's.
     github: String,
-    next_id: AtomicU64,
     /// By version and key, as finishing an upload doesn't say which one is meant.
-    uploads: Mutex<HashMap<(String, String), u64>>,
-    contents: Mutex<HashMap<u64, Content>>,
+    uploads: Mutex<HashMap<(String, String), u128>>,
+    /// By random ids: clients send and get the content without a token, so nobody else may guess its address.
+    contents: Mutex<HashMap<u128, Content>>,
 }
 
 #[derive(Clone)]
@@ -67,7 +67,6 @@ impl Service {
             buffers: Arc::new(Buffers::new(UPLOAD_BUFFERS)),
             url,
             github,
-            next_id: AtomicU64::new(1),
             uploads: Mutex::default(),
             contents: Mutex::default(),
         }
@@ -76,8 +75,10 @@ impl Service {
     pub async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         let what = format!("{} {}", request.method(), request.uri().path());
         let result = if let Some(id) = request.uri().path().strip_prefix(CONTENT) {
-            let id = id.parse().unwrap_or_default();
-            self.content(id, request).await
+            match u128::from_str_radix(id, 16) {
+                Ok(id) => self.content(id, request).await,
+                Err(_) => Ok(status(StatusCode::NOT_FOUND)),
+            }
         } else {
             match (method(&request), format(&request)) {
                 (Some(method), Some(format)) => self.message(method, format, request).await,
@@ -128,11 +129,11 @@ impl Service {
                     if tolerant {
                         Answer::Refused { message: format!("{DENIED} {e}") }
                     } else {
-                        self.start(&message, Content::Discarded).unwrap_or(Answer::NotFound)
+                        self.start(&message, Content::Discarded)?.unwrap_or(Answer::NotFound)
                     }
                 }
             },
-            Method::Finalize => match self.finalize(&message).await {
+            Method::Finalize => match self.finalize(bucket, &message).await {
                 Ok(answer) => answer,
                 Err(e) => {
                     log!("Saving {} failed: {e}", message.key);
@@ -161,7 +162,7 @@ impl Service {
         };
 
         self.renew(&bucket, object);
-        let id = self.add(Content::Download(bucket.clone(), Arc::new(object.clone())));
+        let id = self.add(Content::Download(bucket.clone(), Arc::new(object.clone())))?;
         log!("Found {key}, {} bytes", object.size);
         Ok(Answer::Found { url: self.content_url(id), key })
     }
@@ -190,22 +191,24 @@ impl Service {
         let object = names::object(scope, &message.version, &message.key, time::now_millis());
         let object = object.ok_or_else(|| Error::new("the key is too long for S3"))?;
         let upload = Upload::new(self.s3.clone(), bucket.clone(), self.buffers.clone(), object);
-        Ok(self.start(message, Content::Upload(Arc::new(upload))))
+        self.start(message, Content::Upload(Arc::new(upload)))
     }
 
     /// `None` if this key is already being saved.
-    fn start(&self, message: &Message, content: Content) -> Option<Answer> {
+    fn start(&self, message: &Message, content: Content) -> Result<Option<Answer>> {
         let mut uploads = lock(&self.uploads);
         let name = (message.version.clone(), message.key.clone());
         if uploads.contains_key(&name) {
-            return None;
+            return Ok(None);
         }
-        let id = self.add(content);
+        let id = self.add(content)?;
         uploads.insert(name, id);
-        Some(Answer::Created { url: self.content_url(id) })
+        Ok(Some(Answer::Created { url: self.content_url(id) }))
     }
 
-    async fn finalize(&self, message: &Message) -> Result<Answer> {
+    async fn finalize(&self, bucket: Result<Arc<Bucket>>, message: &Message) -> Result<Answer> {
+        // Only for those who may use the caches, although the upload has a bucket of its own
+        bucket?;
         let id = lock(&self.uploads).remove(&(message.version.clone(), message.key.clone()));
         let id = id.ok_or_else(|| Error::new("the upload was never started"))?;
         let content = lock(&self.contents).remove(&id);
@@ -213,10 +216,11 @@ impl Service {
             let size = upload.finish(message.size).await?;
             log!("Saved {}, {size} bytes", message.key);
         }
-        Ok(Answer::Finalized { id })
+        // Clients only print it
+        Ok(Answer::Finalized { id: 1 })
     }
 
-    async fn content(&self, id: u64, request: Request<Incoming>) -> Result<Response<Body>> {
+    async fn content(&self, id: u128, request: Request<Incoming>) -> Result<Response<Body>> {
         let content = lock(&self.contents).get(&id).cloned();
         match (request.method().as_str(), content) {
             ("GET" | "HEAD", Some(Content::Download(bucket, object))) => self.download(bucket, object, &request),
@@ -281,15 +285,17 @@ impl Service {
         Ok(response.map(incoming))
     }
 
-    fn add(&self, content: Content) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    fn add(&self, content: Content) -> Result<u128> {
+        let mut bytes = [0; 16];
+        rand::fill(&mut bytes).map_err(|_| Error::new("no random numbers"))?;
+        let id = u128::from_ne_bytes(bytes);
         lock(&self.contents).insert(id, content);
-        id
+        Ok(id)
     }
 
-    fn content_url(&self, id: u64) -> String {
+    fn content_url(&self, id: u128) -> String {
         // sccache refuses addresses without the signature that GitHub's always have
-        format!("{}{CONTENT}{id}?sig=none", self.url)
+        format!("{}{CONTENT}{id:032x}?sig=none", self.url)
     }
 }
 

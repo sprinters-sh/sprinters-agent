@@ -21,6 +21,9 @@ use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 pub const PART_SIZE: usize = 8 * 1024 * 1024;
+/// So that the parts in memory stay small. Enough for files of 156 GiB, and for blocks twice as large as those of GitHub's
+/// client.
+const MAX_PART_SIZE: usize = 2 * PART_SIZE;
 /// S3's limit.
 const MAX_PARTS: u32 = 10_000;
 /// How many part numbers are reserved for each large block, as blocks arrive in any order.
@@ -259,6 +262,9 @@ impl State {
 fn large_parts(position: u32, size: u64, max_parts: u32) -> Result<(u32, Vec<usize>)> {
     let size = usize::try_from(size).context(|| "size of the block".into())?;
     let count = (size / PART_SIZE).clamp(1, max_parts as usize);
+    if size.div_ceil(count) > MAX_PART_SIZE {
+        return Err(Error::new("the file or one of its blocks is too large"));
+    }
     let first = position.checked_mul(PARTS_PER_BLOCK).map(|number| number + 1);
     let first = first.filter(|first| *first as usize + count - 1 <= MAX_PARTS as usize);
     let first = first.ok_or_else(|| Error::new("the file is too large"))?;
@@ -346,6 +352,8 @@ mod tests {
         assert_eq!(parts(1, 5 * MIB), (9, vec![5 * MIB]));
         assert_eq!(parts(0, 17 * MIB + 1), (1, vec![17 * MIB / 2, 17 * MIB / 2 + 1]));
         assert_eq!(parts(0, 128 * MIB), (1, vec![16 * MIB; 8]));
+        assert!(large_parts(0, 128 * MIB as u64 + 1, PARTS_PER_BLOCK).is_err());
+        assert!(large_parts(0, u64::MAX, MAX_PARTS).is_err());
         assert!(large_parts(1249, 64 * MIB as u64, PARTS_PER_BLOCK).is_ok());
         assert!(large_parts(1250, 64 * MIB as u64, PARTS_PER_BLOCK).is_err());
         assert!(large_parts(u32::MAX, 64 * MIB as u64, PARTS_PER_BLOCK).is_err());

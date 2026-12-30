@@ -534,6 +534,35 @@ async fn a_token_github_did_not_sign_is_never_sent() {
     assert_eq!(agent.world(|w| w.asked), 0);
 }
 
+/// E.g. a container of the job, which has no token but can reach the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn others_on_the_vm_get_no_access() {
+    let agent = Agent::with_bucket().await;
+    agent.add(&format!("{OWN}v/a/1798585900000"), "x", FUTURE);
+    let upload = agent.create(GITHUB_CLIENT, "new").await;
+    assert_eq!(agent.send("PUT", &upload, &[("x-ms-blob-type", "BlockBlob")], "good").await.status, 201);
+
+    let service = format!("{}/twirp/github.actions.results.api.v1.CacheService", agent.url);
+    let forged = format!("{}AAAA", &authorization()[..authorization().len() - 4]);
+    for token in [None, Some("Bearer x"), Some(forged.as_str())] {
+        let mut headers = vec![("content-type", "application/json"), ("user-agent", GITHUB_CLIENT)];
+        headers.extend(token.map(|token| ("authorization", token)));
+        for (method, message) in [
+            ("GetCacheEntryDownloadURL", r#"{"key":"a","version":"v"}"#),
+            ("CreateCacheEntry", r#"{"key":"b","version":"v"}"#),
+            ("FinalizeCacheEntryUpload", r#"{"key":"new","version":"v","size_bytes":"4"}"#),
+        ] {
+            let answer = agent.send("POST", &format!("{service}/{method}"), &headers, message).await;
+            assert_eq!(serde_json::from_slice::<Value>(&answer.body).unwrap()["ok"], false, "{method} {token:?}");
+        }
+    }
+    for id in ["1", "0", "x", "", &"0".repeat(32)] {
+        assert_eq!(agent.send("GET", &format!("{}/sprinters-cache/{id}", agent.url), &[], "").await.status, 404);
+    }
+    assert_eq!(agent.world(|w| w.asked), 1);
+    assert_eq!(agent.finalize(GITHUB_CLIENT, "new", 4).await["ok"], true, "the job itself isn't affected");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn artifacts_go_to_github() {
     let agent = Agent::with_bucket().await;
