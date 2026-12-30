@@ -64,6 +64,8 @@ enum Attempt {
     Done(Access),
     /// The console hasn't recorded this VM yet.
     NotYet,
+    /// E.g. as the token is that of another job.
+    Refused,
 }
 
 struct Known {
@@ -133,7 +135,8 @@ impl Provider {
                     return Ok(Access::GitHub);
                 }
             };
-            let access = self.first(&proof, start).await;
+            // Not remembered either, as only the token of this job may decide for it
+            let Some(access) = self.first(&proof, start).await else { return Ok(Access::GitHub) };
             *current = Some(Known { access: access.clone(), authorization: authorization.clone() });
             return Ok(access);
         };
@@ -168,21 +171,26 @@ impl Provider {
         usable.then(|| known.access.clone())
     }
 
-    async fn first(&self, proof: &str, start: Instant) -> Access {
+    /// `None` if the console refuses this token.
+    async fn first(&self, proof: &str, start: Instant) -> Option<Access> {
         loop {
             let problem = match self.ask(proof).await {
                 Ok(Attempt::Done(access)) => {
                     if let Access::S3(bucket) = &access {
                         log!("Using bucket {} in {}", bucket.name, bucket.region);
                     }
-                    return access;
+                    return Some(access);
+                }
+                Ok(Attempt::Refused) => {
+                    log!("Passing a request on to GitHub: Sprinters refuses its token");
+                    return None;
                 }
                 Ok(Attempt::NotYet) => "Sprinters doesn't know this VM yet".to_owned(),
                 Err(e) => e.to_string(),
             };
             if start.elapsed() > FIRST_DEADLINE {
                 log!("Using GitHub's cache: {problem}");
-                return Access::GitHub;
+                return Some(Access::GitHub);
             }
             sleep(RETRY_WAIT).await;
         }
@@ -212,6 +220,7 @@ impl Provider {
         match status {
             StatusCode::OK => parse(&answer, ipv6).map(Attempt::Done),
             StatusCode::TOO_EARLY => Ok(Attempt::NotYet),
+            StatusCode::FORBIDDEN => Ok(Attempt::Refused),
             _ => Err(Error::new(format!("Sprinters answered with status {status}"))),
         }
     }

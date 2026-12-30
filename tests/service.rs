@@ -596,6 +596,21 @@ async fn artifacts_go_to_github() {
     assert_eq!(agent.world(|w| w.asked), 0);
 }
 
+/// E.g. that of another job, which is signed by GitHub, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_console_refuses_decides_nothing() {
+    let agent = Agent::start(vec![(403, String::new()), s3_answer(Some(OWN), 3600)]).await;
+    agent.add(&format!("{OWN}v/a/1798585900000"), "x", FUTURE);
+    let path = "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL";
+    let authorization = authorization();
+    let headers = [("content-type", "application/json"), ("authorization", authorization.as_str())];
+    let message = r#"{"key":"a","version":"v"}"#;
+    let answer = agent.send("POST", &format!("{}{path}", agent.url), &headers, message).await;
+    assert_eq!(answer.body, format!("POST {path} {message}"));
+    assert_eq!(agent.world(|w| w.asked), 1, "asking again wouldn't help");
+    assert!(agent.find("a", &[]).await.is_some(), "the job uses S3");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn credentials_still_valid_are_used_without_waiting() {
     let agent = Agent::start(vec![s3_answer(Some(OWN), 60)]).await;
