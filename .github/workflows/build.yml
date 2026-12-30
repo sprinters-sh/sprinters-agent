@@ -14,12 +14,10 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner-spec: m8id.xlarge:ubuntu-26.04-minimal
+            runner: ubuntu-26.04
           - arch: arm64
-            runner-spec: m8gd.xlarge:ubuntu-26.04-arm-minimal
-    runs-on:
-      - sprinters:aws:${{ matrix.runner-spec }}:spot=rerun
-      - ${{ github.run_id }}-${{ github.run_attempt }}-test-${{ matrix.arch }}
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: Check and test
@@ -28,9 +26,7 @@ jobs:
         run: ./tests/clients.sh
 
   build:
-    runs-on:
-      - sprinters:aws:m8id.xlarge:ubuntu-26.04-minimal:spot=rerun
-      - ${{ github.run_id }}-${{ github.run_attempt }}-build
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - name: Build
@@ -45,7 +41,7 @@ jobs:
   # In its own job, so that nothing the build downloads can use the token that may publish
   publish:
     needs: [test, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
