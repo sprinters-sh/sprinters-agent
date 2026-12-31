@@ -4,7 +4,7 @@
 #   build.sh                     formats, checks and tests the code
 #   build.sh check               the same, but fails if the code isn't formatted
 #   build.sh bin                 builds target/bin/sprinters-agent for this machine
-#   build.sh release <directory> builds sprinters-agent-x64 and sprinters-agent-arm64, and collects the licenses of what they contain
+#   build.sh release <directory> builds sprinters-agent-x64.tar.gz and sprinters-agent-arm64.tar.gz, with the licenses of what they contain
 set -e
 cd "$(dirname "$0")"
 
@@ -25,11 +25,7 @@ if [ "$1" = "release" ]; then
       else
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
       fi
-      for arch in x64:x86_64 arm64:aarch64; do
-        target=${arch#*:}-unknown-linux-musl
-        cargo build -q --locked --release --bin sprinters-agent --target "$target"
-        cp "/target/$target/release/sprinters-agent" "/out/sprinters-agent-${arch%:*}"
-      done
+      mkdir /tmp/release
       {
         echo "== musl =="
         cat licenses/musl.txt
@@ -43,8 +39,13 @@ if [ "$1" = "release" ]; then
             # Without the one of MIT, all of them, e.g. of aws-lc
             if [ -f LICENSE-MIT ]; then cat LICENSE-MIT; else cat LICENSE*; fi
           done
-      } > /tmp/licenses
-      gzip -n < /tmp/licenses > /out/sprinters-agent-licenses.gz
+      } > /tmp/release/LICENSES
+      for arch in x64:x86_64 arm64:aarch64; do
+        target=${arch#*:}-unknown-linux-musl
+        cargo build -q --locked --release --bin sprinters-agent --target "$target"
+        cp "/target/$target/release/sprinters-agent" /tmp/release/
+        tar -czf "/out/sprinters-agent-${arch%:*}.tar.gz" -C /tmp/release sprinters-agent LICENSES
+      done
       chown "$OWNER" /out/sprinters-agent-*'
 elif [ "$1" = "bin" ]; then
   # shellcheck disable=SC2016
