@@ -38,6 +38,8 @@ if [ "$1" = "release" ]; then
             cd /usr/local/cargo/registry/src/*/"$name-${version#v}"
             # Without the one of MIT, all of them, e.g. of aws-lc
             if [ -f LICENSE-MIT ]; then cat LICENSE-MIT; else cat LICENSE*; fi
+            # The C code of mimalloc has one of its own
+            if [ -d c_src/mimalloc ]; then cat c_src/mimalloc/v3/LICENSE; fi
           done
       } > /tmp/release/LICENSES
       for arch in x64:x86_64 arm64:aarch64; do

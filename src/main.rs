@@ -1,3 +1,4 @@
+use mimalloc::MiMalloc;
 use sprinters_agent::access::Provider;
 use sprinters_agent::error::{Context, Error, Result};
 use sprinters_agent::http::Client;
@@ -11,6 +12,10 @@ use tokio::net::TcpListener;
 /// Link-local, as such addresses are never routed, so it can't clash with one the job needs. Not one that AWS uses.
 const ADDRESS: &str = "169.254.31.85:31385";
 const GITHUB: &str = "https://results-receiver.actions.githubusercontent.com";
+
+/// The one of musl returns large blocks to Linux right away, which then has to provide and clear them again and again.
+#[global_allocator]
+static ALLOCATOR: MiMalloc = MiMalloc;
 
 #[tokio::main]
 async fn main() {

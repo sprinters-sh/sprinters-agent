@@ -24,7 +24,9 @@ struct Keys {
     keys: Vec<Key>,
 }
 
-#[derive(Deserialize)]
+/// Other kinds of keys lack some of these, and must not prevent the use of the right one.
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Key {
     kid: String,
     n: String,

@@ -41,7 +41,8 @@ impl Downloads {
                 async move { task.await.map_err(|e| Error::new(e.to_string()))? }
             })
             .buffered(CONNECTIONS)
-            .map_ok(Frame::data)
+            .map_ok(|content| stream::iter(content).map(|piece| Ok(Frame::data(piece))))
+            .try_flatten()
             .inspect_err(|e| crate::log!("Download failed: {e}"));
         StreamBody::new(parts).boxed_unsync()
     }

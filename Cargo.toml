@@ -13,6 +13,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "tokio"] }
+mimalloc = { version = "0.1", default-features = false }
 num-bigint = "0.4"
 rustix = { version = "1", features = ["net"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }

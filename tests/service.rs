@@ -212,7 +212,13 @@ fn answer(world: &Mutex<World>, request: &Request<Bytes>) -> Response<Body> {
     } else if path == "/keys" && world.keys_down {
         (503, Bytes::new())
     } else if path == "/keys" {
-        (200, JOB_TOKEN.into())
+        let mut keys: Value = serde_json::from_str(JOB_TOKEN).unwrap();
+        // Of another kind
+        keys["keys"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"kty": "EC", "kid": "ec", "crv": "P-256", "x": "AA", "y": "AA"}));
+        (200, keys.to_string().into())
     } else if let Some(path) = path.strip_prefix("/github") {
         let host = request.headers()["host"].to_str().unwrap();
         assert!(host.starts_with("127.0.0.1:"));

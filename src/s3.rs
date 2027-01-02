@@ -77,6 +77,8 @@ impl<'a> Operation<'a> {
 struct Answer {
     etag: Option<String>,
     body: Bytes,
+    /// Instead of the body, if this is part of an object.
+    content: Vec<Bytes>,
 }
 
 impl Answer {
@@ -114,16 +116,18 @@ impl S3 {
         }
     }
 
-    /// Part of an object, which must not have changed since it was listed.
-    pub async fn get(&self, bucket: &Bucket, object: &Object, start: u64, length: u64) -> Result<Bytes> {
+    /// Part of an object, which must not have changed since it was listed. In the pieces in which it arrived, as joining them
+    /// takes a large part of the time of a download on small instances.
+    pub async fn get(&self, bucket: &Bucket, object: &Object, start: u64, length: u64) -> Result<Vec<Bytes>> {
         if length == 0 {
-            return Ok(Bytes::new());
+            return Ok(Vec::new());
         }
         let operation = Operation::new("GET", &object.name)
             .header("range", format!("bytes={start}-{}", start + length - 1))
             .header("if-match", object.etag.as_str());
         let answer = self.call(bucket, &operation).await?;
-        if answer.body.len() as u64 == length { Ok(answer.body) } else { Err(Error::new("S3 sent too little")) }
+        let received: usize = answer.content.iter().map(Bytes::len).sum();
+        if received as u64 == length { Ok(answer.content) } else { Err(Error::new("S3 sent too little")) }
     }
 
     pub async fn put(&self, bucket: &Bucket, name: &str, content: Bytes) -> Result<()> {
@@ -242,9 +246,17 @@ impl S3 {
 async fn read(response: Response<Incoming>) -> std::result::Result<Answer, Failure> {
     let status = response.status();
     let etag = response.headers().get("etag").and_then(|value| value.to_str().ok()).map(str::to_owned);
-    let body = response.into_body().collect().await;
-    let body = body.context(|| "reading from S3".into()).map_err(Failure::Temporary)?.to_bytes();
-    let answer = Answer { etag, body };
+    let mut body = response.into_body();
+    if status == StatusCode::PARTIAL_CONTENT {
+        let mut content = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.context(|| "reading from S3".into()).map_err(Failure::Temporary)?;
+            content.extend(frame.into_data());
+        }
+        return Ok(Answer { etag, body: Bytes::new(), content });
+    }
+    let body = body.collect().await.context(|| "reading from S3".into()).map_err(Failure::Temporary)?.to_bytes();
+    let answer = Answer { etag, body, content: Vec::new() };
 
     // Completing and copying may still fail after S3 has started to answer with status 200
     let error = answer.text().get(..200).unwrap_or(answer.text()).contains("<Error>");
